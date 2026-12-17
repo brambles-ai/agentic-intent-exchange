@@ -6,8 +6,8 @@ A handoff moves one shopper's brief from a sender to the one receiver the shoppe
 
 1. A shopper talks to a participating sender. The sender reports the current shopping task, or AIX extracts it, as a versioned, structured brief. AIX scores its quality before anything is delivered.
 2. The sender reports the handoff to a store. If the receiver has verified that domain and runs a live campaign that matches the task and its quality bar, AIX answers an AIX link and a parameter for the sender's own link. Nothing is charged yet.
-3. The shopper opens the link or lands on the store with the parameter within an hour, or their agent completes an order through the store's API and the receiver redeems the handoff id. Brambles' checks confirm it is a real visit. Then the recipient-bound receipt is issued, the receiver is charged and the sender is credited. This is the delivered intent.
-4. The receiver obtains the receipt through an HTTPS webhook, or retrieves its exact delivery through the authenticated API or MCP integration.
+3. A qualifying click, landing, agent arrival or completed-order redemption triggers delivery. AIX issues a receipt for the selected store, charges the campaign and credits the sender once per eligible task revision and destination domain. A later order adds no second fee for that delivery.
+4. The receiver gets the original signed receipt by webhook or looks up the AIX-verified context through the authenticated API or MCP.
 5. The receiver's server verifies the receipt and records a signed `verified` acknowledgment after durable storage. A plain HTTP 200 does not confirm verification.
 6. The receiver loads the brief into its agent turn or applies it to catalog candidates. Only after that action succeeds does its server record `applied`.
 7. The receiver may report an observed outcome against that exact receipt. An outcome report is not proof of conversion lift.
@@ -23,7 +23,18 @@ A handoff moves one shopper's brief from a sender to the one receiver the shoppe
 
 ## Ways a receiver can receive
 
-The first four are ways a delivered intent is confirmed. The last three are ways the receiver gets the receipt.
+Use the route that matches the actual visit. A report, speculative cart or link scan alone never qualifies.
+
+### Agent arrival
+
+For production campaigns started under the December 16, 2026 terms, both sides must accept those terms. The campaign authorizes automatic delivery within its monthly limit. No purchase or per-brief approval is required.
+
+1. Obtain the shopper’s explicit permission to share the current request with this store. The sender’s server calls `POST /handoffs` with `session_id`, the store’s `destination_url`, `consent: "granted"` and `agent_consent: "granted"`.
+2. If AIX returns an `arrival_token`, relay it and the `handoff_id` privately to that store’s authenticated backend. Keep the token out of URLs, logs, prompts, model tool results and checkout metadata. An ID alone cannot authorize delivery.
+3. When the shopper’s agent actually reaches the store, its server automatically calls `POST /handoffs/{handoff_id}/agent-arrival` with the private `arrival_token` and the shopper’s boolean `gpc` signal. Use a live receiver key with both `claim` and `pull`. Confirm within the handoff hour and before the task expires. Honor withdrawal and Global Privacy Control.
+4. On `redeemed: true`, use `receipt_id` to retrieve the context or match the webhook. Treat a duplicate as the same delivery. Never bypass a refusal. The sandbox uses the [test delivery flow](../examples/sandbox-handoff.md).
+
+With MCP, the trusted sender host passes `consent: "granted"` to `report_handoff` and sets `_meta["brambles.ai/agent_consent"]` to `"granted"`. Only the hosts relay the returned `_meta["brambles.ai/arrival_token"]`. The receiver host calls `agent_arrival` with `handoff_id` and `gpc`, supplying the token in that same private metadata field. If your host exposes metadata to the model, use server-to-server HTTPS instead.
 
 ### Click
 
@@ -44,11 +55,13 @@ When a shopper's agent buys through the store's checkout API, nobody visits a pa
 - UCP: `"attribution": { "aix_handoff": "aixho_…" }`
 - ACP: `"affiliate_attribution": { "provider": "aix.brambles.ai", "token": "aixho_…", "touchpoint": "first" }`
 
-When the checkout completes an order, the receiver's server redeems it with `POST /handoffs/{handoff_id}/redeem` and `{"via": "checkout", "order_id": "<your order id>"}`. A cart that never becomes an order is never charged. AIX adds no checkout of its own and never touches the payment.
+When the checkout completes an order, the receiver's server redeems it with `POST /handoffs/{handoff_id}/redeem` and `{"via": "checkout", "order_id": "<your order id>"}`. This redemption path requires a completed order. An earlier qualifying arrival may already have delivered the brief. AIX adds no checkout of its own and never touches the payment.
 
 ### Personal agent
 
-A store lists `brambles.ai/aix` in the `extensions` of its `/.well-known/poppy.json`. The shopper's agent puts the handoff id in the `context` of its first message to the store's agent. When the conversation completes an order, the receiver redeems it with `{"via": "agent", "order_id": "<your order id>"}`. A conversation that ends without an order is never charged. The Personal Agent Protocol is a draft (0.3) and can change.
+A store lists `brambles.ai/aix` in the `extensions` of its `/.well-known/poppy.json`. The shopper's agent puts the handoff id in the `context` of its first message to the store's agent. When the conversation completes an order, the receiver redeems it with `{"via": "agent", "order_id": "<your order id>"}`. Use this order route only for a completed purchase. For delivery before purchase, see [agent arrival](#agent-arrival). The Personal Agent Protocol is a draft (0.3) and can change.
+
+## How the store gets the delivery
 
 ### Webhook
 
@@ -60,7 +73,7 @@ AIX pushes each delivery to the receiver's HTTPS webhook as an `aix.delivery.v1`
 
 ### MCP
 
-The endpoint is `https://aix.brambles.ai/api/aix/mcp`, over Streamable HTTP, with `Authorization: Bearer <key>`. A key sees only the tools it can call. Receiver tools include `subscribe_intents` (a poll, not a push stream), `get_intent_context`, `redeem_handoff`, `acknowledge_delivery`, `delivery_status`, `report_outcome` and `get_activity`.
+The endpoint is `https://aix.brambles.ai/api/aix/mcp`, over Streamable HTTP, with `Authorization: Bearer <key>`. A key sees only the tools it can call. Receiver tools include `agent_arrival`, `subscribe_intents` (a poll, not a push stream), `get_intent_context`, `redeem_handoff`, `acknowledge_delivery`, `delivery_status`, `report_outcome` and `get_activity`.
 
 ---
 

@@ -7,7 +7,7 @@ The brief is the readable request that travels from the sender to the receiver. 
 
 ## What the receiver's agent uses
 
-The verified agent response is `aix.agent-context.v1`. It holds a readable `brief`, the canonical `shopping_context`, derived `activation` fields, the exact delivery `reference`, and the acknowledgment `events` recorded so far. The full signed receipt stays in the receiver's backend.
+The verified agent response is `aix.agent-context.v1`. It holds a readable `brief`, the canonical `shopping_context`, derived `activation` fields and the exact delivery `reference`. HTTPS `GET /deliveries/{receipt_id}` includes acknowledgment events. With MCP, use `get_intent_context` for the brief and `delivery_status` for events. Independent verification requires the original signed webhook receipt.
 
 ## Shopping context fields
 

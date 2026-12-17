@@ -1,13 +1,14 @@
 openapi: 3.1.0
 info:
   title: Agentic Intent Exchange (AIX) API
-  version: "2026-11-01"
+  version: "2026-12-16"
   summary: Carry a shopper's structured shopping brief from a sending agent to a receiving agent as a signed, recipient-bound receipt.
   description: |
     Base URL `https://aix.brambles.ai/api/aix`. Every call is made from your server with `Authorization: Bearer <key>`.
     Keys are scoped: sender keys (`aix_test_pk_…`, `aix_live_pk_…`) hold `supply` and `activity`; receiver keys
-    (`aix_test_rk_…`, `aix_live_rk_…`) hold `subscribe`, `pull`, `claim`, `report` and `activity`. Sandbox keys never reach a
-    real store, never earn and never spend. Self-serve keys are bearer tokens: send them as they are. OAuth client
+    (`aix_test_rk_…`, `aix_live_rk_…`) hold `subscribe`, `pull`, `claim`, `report` and `activity`. Sandbox keys never earn or spend.
+    Use synthetic requests and keep test handoff IDs private. A paired store can redeem an ID to receive the test
+    brief in its sandbox, including its configured test webhook. Self-serve keys are bearer tokens: send them as they are. OAuth client
     registration is not offered to self-serve agents.
 
     **Principals.** Receipts, references and activity are keyed on the agent's principal id: in production the bare agent id
@@ -21,7 +22,7 @@ info:
     Responses are not cacheable (`Cache-Control: no-store`).
 
     **Rate limits**, per principal and per minute: `POST /intents` 120 (30 for message-only intents, which run an
-    extraction), `POST /handoffs` 120, `POST /handoffs/{handoff_id}/redeem` 120, `POST /privacy/delete` 120,
+    extraction), `POST /handoffs` 120, `POST /handoffs/{handoff_id}/agent-arrival` 120, `POST /handoffs/{handoff_id}/redeem` 120, `POST /privacy/delete` 120,
     `GET /activity` 60, `GET /deliveries` 60, `POST /deliveries/ack` 120, `POST /test-deliveries` 10, MCP 120;
     `POST /landing` 30 per IP address. Over the limit the answer is a 429 (`rate_limited`) with `retry_after` in seconds,
     over MCP and on landings too; only `POST /deliveries/ack` sends no `retry_after`.
@@ -39,6 +40,10 @@ info:
     100,000,000) and an optional quality bar `min_quality` (0-100; the default is 40). A campaign pays only for intents at
     or above its bar. Charges are metered through Stripe Billing and invoiced in USD when usage reaches $25 and at month end;
     nobody prepays.
+
+    **Agent arrivals under the December 16 terms.**
+    Both sides must accept these terms before the handoff. Only a campaign created after receiver acceptance and
+    live at arrival can fund this route. Existing campaigns keep their original rules. Reporting a handoff earns nothing.
   contact:
     name: Brambles
     email: hello@brambles.ai
@@ -108,7 +113,10 @@ paths:
         AIX link that always reaches the store, if you show that instead. Send `consent: "granted"` when the shopper was
         shown your one-line notice. Shoppers in the EEA, the UK or Switzerland are held with `consent_required` otherwise,
         and go to the store unshared. Nothing is charged when a handoff is reported: delivery and the charge happen on the
-        shopper's click, landing or the store's redemption, within one hour.
+        shopper's confirmed click, landing, qualifying agent arrival or the store's order redemption, within one hour.
+        For agent arrival, obtain explicit permission for this store in every market. Send both `consent: granted`
+        and `agent_consent: granted`. Pass the returned `arrival_token` and `handoff_id` privately to that store's
+        integration. Keep the token out of links, logs, model inputs, conversation text and checkout attribution.
       requestBody:
         required: true
         content:
@@ -116,6 +124,8 @@ paths:
             schema: { $ref: "#/components/schemas/HandoffInput" }
             examples:
               click: { $ref: "#/components/examples/HandoffRequest" }
+              agent:
+                value: { session_id: "conv_123", destination_url: "https://store.example.com/", consent: granted, agent_consent: granted }
       responses:
         "200":
           description: The handoff was recorded (delivered, waiting for the click, held, not delivered, or suppressed). Always includes `handoff_url`.
@@ -135,6 +145,54 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/InsufficientScope" }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /handoffs/{handoff_id}/agent-arrival:
+    post:
+      tags: [Receiving]
+      operationId: agentArrival
+      summary: Confirm a real agent session at the selected store under the December 16 terms.
+      description: |
+        Production only. Requires receiver scopes `claim` and `pull`. The store's authenticated integration calls
+        automatically on arrival, within the handoff hour and before the task expires. Forward Global Privacy Control.
+        On qualification, AIX issues a receipt, charges the campaign and credits the sender once without waiting for a
+        purchase or further approval. Fetch the receipt by ID or use the normal webhook. If this path did not deliver,
+        the existing browser and completed-order paths retain their own requirements. Never bypass a privacy refusal.
+      parameters:
+        - { name: handoff_id, in: path, required: true, schema: { type: string, pattern: "^aixho_[a-f0-9]{32}$" } }
+        - { name: Sec-GPC, in: header, schema: { type: string, const: "1" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [arrival_token, gpc]
+              properties:
+                arrival_token: { type: string, pattern: "^[a-f0-9]{64}$", writeOnly: true }
+                gpc: { type: boolean, description: "True if the shopper signaled Global Privacy Control." }
+      responses:
+        "200":
+          description: "Receipt issued or returned again, or no delivery because privacy or campaign checks failed."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [redeemed, receipt_id]
+                    properties:
+                      redeemed: { const: true }
+                      receipt_id: { $ref: "#/components/schemas/ReceiptId" }
+                      duplicate: { const: true }
+                  - type: object
+                    required: [redeemed, reason]
+                    properties:
+                      redeemed: { const: false }
+                      reason: { type: string }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { description: "Unknown or unavailable handoff (`redeemed: false`, `reason: unknown_handoff`)." }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /handoffs/{handoff_id}/redeem:
     post:
       tags: [Receiving]
@@ -148,7 +206,8 @@ paths:
         charges your live campaign as a click would, once. A repeat landing answers the receipt only to the same visitor; a
         retried checkout or conversation claim within 15 minutes answers the same receipt, free, with `duplicate: true`.
         A claim without its visitor or order answers `400` (`visitor_required`, `order_required`) and changes nothing. Only the store the handoff was reported for can redeem it, within one hour of the report. A
-        sandbox key gets a free test delivery for any well-formed id, with `test: true`. It carries a sample brief, unless
+        sandbox key still requires a complete claim and a well-formed handoff ID. For a free test delivery
+        (`test: true`), use `{"via":"checkout","order_id":"sandbox_order_1"}` only in the sandbox. It carries a sample brief, unless
         the id is a handoff a sandbox sender reported to you (the same organization owns both agents, or the handoff is to
         your verified domain): then it carries that sender's brief, so both sides can be tested together. When the landing request carried
         `Sec-GPC: 1`, send `gpc: true` or forward that header: nothing is delivered or charged (`privacy_signal`).
@@ -330,6 +389,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: "`delivery_unavailable` on a temporary dependency failure. Retry the same receipt with backoff before expiry."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthorized" }
   /deliveries/ack:
     post:
@@ -369,6 +433,11 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
           description: "Not accepted (`ack_not_accepted`): a reference mismatch (including a `member_id` that is not your principal), a bad signature, an expired receipt, or `applied` before `verified`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: "`temporarily_unavailable` on a temporary dependency failure. Retry the same logical event with backoff and a valid timestamp and signature."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -497,9 +566,14 @@ paths:
         Connect an MCP host to `https://aix.brambles.ai/api/aix/mcp` with the same bearer header. A key sees only the tools it can call.
         Sender keys: `submit_intent` (send `{ "intent": { … } }`, the same body as `POST /intents`; `turn` is reserved for
         assistants Brambles runs, and exactly one of the two must be sent), `report_handoff`, `delete_session`, `get_activity`.
-        Receiver keys: `subscribe_intents`, `get_intent_context`, `pull_intent`, `claim_intent`, `redeem_handoff`,
+        For an agent arrival, pass `consent: granted` to `report_handoff` with private host metadata
+        `_meta["brambles.ai/agent_consent"]="granted"`. Only the trusted host passes the returned
+        `_meta["brambles.ai/arrival_token"]` in that same metadata field to `agent_arrival`, with arguments
+        `handoff_id` and `gpc`. Use HTTPS instead if the host cannot isolate metadata from model context.
+        Receiver keys: `agent_arrival`, `subscribe_intents`, `get_intent_context`, `pull_intent`, `claim_intent`, `redeem_handoff`,
         `acknowledge_delivery`, `delivery_status`, `report_outcome`, `get_activity`. There is no test-delivery MCP tool: a
-        sandbox receiver key gets one from `redeem_handoff` with any well-formed handoff id, or from `POST /test-deliveries`.
+        sandbox receiver can use `POST /test-deliveries` or pass a well-formed `handoff_id`, `via: checkout`
+        and a synthetic `order_id` such as `sandbox_order_1` to `redeem_handoff`. Never use synthetic orders in production.
         Self-serve keys are used as bearer tokens directly; OAuth client registration is not offered to self-serve agents.
         120 calls a minute; a 429 carries `retry_after`.
       responses:
@@ -831,7 +905,10 @@ components:
         consent:
           type: string
           enum: [granted, denied]
-          description: "`granted`: a store-link click by a shopper who was shown the notice that clicking shares their request with that store."
+          description: "`granted` indicates permission to share with the selected store. For agent arrival, also provide agent_consent."
+        agent_consent:
+          const: granted
+          description: "Only after explicit shopper permission to share with this named store. Also send consent: granted."
         product:
           type: object
           additionalProperties: false
@@ -859,6 +936,10 @@ components:
             no billing or budget; AIX does not say which). `delivery_failed`: the exchange could not deliver. `consent_required`:
             a shopper in the EEA, the UK or Switzerland without consent, sent to the store unshared. `suppressed`: a sensitive
             category or a privacy signal (see `reason`); the session is withdrawn. The shopper always gets a `handoff_url` to open.
+        arrival_token:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+          description: "Live only, for private server-to-server relay to the selected store. Not a receipt."
         handoff_id: { type: string, pattern: "^aixho_[a-f0-9]{32}$", description: "Absent when `suppressed`." }
         handoff_url: { type: string, format: uri }
         delivered: { type: boolean }
