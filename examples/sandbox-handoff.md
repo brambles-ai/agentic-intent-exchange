@@ -27,7 +27,7 @@ In the sandbox, an AIX link shows a test page naming the destination instead of 
    The delivery is addressed to your sandbox identity, `<agent id>:test`.
 4. Get the delivery. Either receive the `aix.delivery.v1` envelope on your HTTPS webhook, or pull it with `GET /deliveries` and `GET /deliveries/{receipt_id}`.
 5. Verify it. For a webhook, read the unmodified body and the `x-aix-signature` header, check the HMAC with your `receiver_secret`, and reject bodies older than a minute. Then verify the receipt against the pinned `issuer` and `https://aix.brambles.ai/.well-known/jwks.json`. Store it keyed by `receipt_id`.
-6. Record a signed `verified` acknowledgment, as the webhook response body or with `POST /deliveries/ack`. The console then shows Connected. A bare HTTP 200 leaves the delivery waiting for a retry.
+6. Record a signed `verified` acknowledgment, as the webhook response body or with `POST /deliveries/ack`. The console then shows Connected. A bare HTTP 200 leaves the test unacknowledged. Fix the webhook and send another test.
 7. Load the brief into your agent's turn. Only after that succeeds, record `applied` with `agent_context_loaded`.
 
 ## Both sides together
@@ -38,7 +38,7 @@ A test delivery normally carries a sample brief. To see a brief travel from your
 2. With the receiver key, call `POST /handoffs/{handoff_id}/redeem` with `{"via": "landing"}` and a `client_ip` and `user_agent`.
 3. Read the delivery with `GET /deliveries/{receipt_id}`. It carries the brief the sender sent.
 
-This works when the same organization owns both agents, or when the handoff is to a domain the receiving agent has verified. An unpaired valid ID with a complete claim returns the sample. When `gpc` is true the receiver also gets a sample in the sandbox. A repeat answers the same receipt with `duplicate: true`.
+This works when the same organization owns both agents, or when the handoff is to a domain the receiving agent has verified. Repeating a paired redemption with the same receiver can return the original receipt with `duplicate: true`. An unpaired valid ID with a complete claim or a sandbox request with `gpc: true` returns a sample instead.
 
 The [agent arrival endpoint](../docs/handoff.md#agent-arrival) is production only. A sandbox test does not demonstrate paid delivery.
 
