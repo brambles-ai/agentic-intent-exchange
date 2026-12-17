@@ -25,9 +25,9 @@ The signed payload binds:
 
 ## What it discloses
 
-Every receipt discloses `core`: the shopping context, the sender's agent identifier, the domain and path of the shopper's page (without query strings or identifier-like segments), and the consent flag.
+Every receipt discloses `core`: the shopping context, the sender's agent identifier, the sender domain when available, a task-specific session pseudonym and the consent flag.
 
-Self-serve deliveries also disclose two further claim classes:
+Agent arrivals omit both `click_context` and `session`. Browser receipts can include these classes when available.
 
 | Class | Contents |
 |---|---|
@@ -40,12 +40,14 @@ Signing protects integrity and attribution. It does not encrypt the receipt. Dis
 
 ## How a receiver verifies it
 
-Check all of these:
+Authenticate the webhook timestamp and HMAC over its original body first. Use the complete original receipt including the final `~` for independent verification. A lookup by ID returns a view verified by AIX. See the [full verification procedure](https://www.brambles.ai/agentic-intent-exchange/docs/receipt-format#verification).
 
-- the signature;
+Check the following before using a receipt.
+
+- the issuer, receipt signing key and ES256 signature;
 - the complete disclosure profile (missing, extra, duplicate or colliding disclosures fail verification);
 - the exact recipient: `aud` equals the receiver's principal;
-- the receipt identifier;
+- all six reference fields derived from the receipt (`receipt_id`, `member_id`, `receipt_sha256`, `task_id`, `revision`, `expires_at`);
 - the validity times;
 - the consent flag;
 - the shopping schema;
@@ -57,18 +59,18 @@ After signature verification, still check that the context matches the shopper's
 
 A receipt ID alone is not a credential. Every authenticated read and acknowledgment is scoped to its receiving principal.
 
-## Where the signing keys are
+## Public verification keys
+
+The public directory contains verification keys for receipts and access tokens. Use only the receipt keys (`aix-signing-prod-1` and the historical `ain-signing-prod-1`) for receipts. The directory contains no shopping requests or transaction ledger.
 
 - Public keys: `https://aix.brambles.ai/.well-known/jwks.json`
 - Trusted issuer: the `issuer` value from `GET /receiver/config`. Configure the trusted issuer and key separately. Never fetch an arbitrary key URL named in an incoming receipt.
 - Credential type (v1): `https://aix.brambles.ai/credentials/intent-receipt-v1`
 
-The API base is `https://aix.brambles.ai`. The issuer keeps its original identifier. An API hostname change is not a signing-identity migration. Key rotation is announced in the changelog.
-
 ## After verification
 
-The receiver's server records a signed `verified` acknowledgment after it has verified and stored the delivery. It records `applied` only after its backend actually used the context. A plain HTTP 200 is not an acknowledgment. The envelope and acknowledgment schemas are in [`../spec/spec/`](../spec/spec/).
+Record `verified` after verification and durable storage. Record `applied` only after the store loads the brief into the agent turn or ranks products with it. An HTTP 200 alone cannot establish either event. The store authenticates these reports with its shared receiver secret using HMAC-SHA256. Public receipt keys cannot verify them. Compare reports against the actual agent or catalog action.
 
----
+On an HTTP 503 from receipt lookup or acknowledgment, retry the same operation with backoff while permission and validity still hold. Preserve the original event and timestamp within the five-minute acknowledgment window. Investigate a 404 lookup or 409 acknowledgment before retrying.
 
-Drawn from the public docs page "Shopping context and delivery receipts" (https://www.brambles.ai/agentic-intent-exchange/docs/receipt-format). The pseudonym sentence is from "Sending agents" (https://www.brambles.ai/agentic-intent-exchange/docs/sending-agents).
+See the [envelope and acknowledgment schemas](../spec/spec/).

@@ -26,7 +26,7 @@ API base: https://aix.brambles.ai/api/aix
   prompt. If it is missing, ask the user to create a free AIX account and sending agent at
   https://www.brambles.ai/agentic-intent-exchange/connect?role=sender (it shows the key once), then to store it as
   `AIX_SENDER_KEY`. Never invent one.
-- Sandbox keys (`aix_test_pk_…`) never reach a real store and never earn. A
+- Sandbox keys (`aix_test_pk_…`) never earn or charge a campaign. A
   person creates the production key (`aix_live_pk_…`) in the AIX console after
   a test handoff succeeds. Do not switch to production yourself.
 - AIX must never slow down or break the shopper's experience. Call it from the
@@ -178,6 +178,16 @@ A handoff needs an accepted intent for the same `session_id` first
 sensitive topic answers `"status":"suppressed"` (`sensitive_category`) and
 withdraws the session; keep your link unchanged.
 
+**Agent arrivals.** Qualifying new campaigns
+authorize delivery when the shopper's agent arrives. First obtain explicit permission
+to share this shopping request with the named store for a paid recommendation. A link
+notice alone is insufficient. Forward privacy signals. Report consent and agent_consent
+as "granted". Pass the handoff_id and arrival_token privately to the store host.
+With MCP report_handoff, supply consent as an argument and agent_consent through
+request _meta["brambles.ai/agent_consent"]. Relay result _meta["brambles.ai/arrival_token"]
+through trusted hosts only. Keep tokens out of model context, links, logs and checkout
+attribution. Reporting a handoff alone never earns a fee.
+
 **Agentic checkout (UCP, ACP).** If your assistant buys for the shopper through the
 store's checkout API instead of sending them to the page, there is no click. Report
 the handoff as usual and pass its `handoff_id` in the checkout; the store redeems it
@@ -196,10 +206,9 @@ file, `https://<store domain>/.well-known/poppy.json`:
 `"extensions": {"brambles.ai/aix": {"version": "1"}}`. When your agent talks to such a
 store through PAP instead of sending the shopper to a page, report the handoff as usual
 (the store's URL as `destination_url`) and put its id in the `context` of your first
-message to the store's agent: `"brambles.ai/aix": {"handoff_id": "<handoff_id>"}`. When
-the conversation completes an order, the store redeems it and you are credited as for a
-click; a conversation without an order earns nothing. Put nothing else about the shopper
-in it.
+message to the store's agent: `"brambles.ai/aix": {"handoff_id": "<handoff_id>"}`. Use
+the private agent arrival integration above where supported. Otherwise the store can
+redeem after an order completes. Never include the shopper's personal details.
 
 ## 4. Honour deletion requests
 
@@ -218,6 +227,12 @@ Repeating the call is safe. Billing records stay; they hold no shopper content.
 Map a shopper to all of their session ids yourself: AIX only knows sessions.
 
 ## 5. Verify in the sandbox
+
+Use only synthetic requests. Keep test handoff IDs private. Opening the AIX
+handoff URL shows a test page. Separately, a paired receiver can redeem a test
+ID and receive the test brief in its sandbox, including its configured test webhook.
+Pair only with an intended test partner. Both agents must belong to the same
+organization or the receiver must have verified the destination domain.
 
 1. Send one intent and one handoff with the sandbox key (any public https store
    URL works; `invalid_destination_url` means the address is not one, and a 400

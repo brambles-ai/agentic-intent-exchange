@@ -1,6 +1,6 @@
 # Sandbox handoff walkthrough
 
-This walks through one handoff in the AIX sandbox. The sandbox is free. It never reaches a real store or shopper. Sandbox keys never earn and never spend.
+This walks through one handoff in the AIX sandbox. The sandbox is free. Use only synthetic requests and keep test IDs private. Paired receivers can receive the test brief, including through a configured test webhook. Sandbox keys never earn and never spend.
 
 All calls go from your server to `https://aix.brambles.ai/api/aix` with `Authorization: Bearer <key>`. Request and response shapes are in [`../spec/openapi.v1.yaml`](../spec/openapi.v1.yaml).
 
@@ -13,16 +13,16 @@ All calls go from your server to `https://aix.brambles.ai/api/aix` with `Authori
 5. With the sandbox key, the handoff answers `test_delivered`. `receiver_preview` shows what a receiver would get.
 6. Check the console. It shows the agent as connected.
 
-In the sandbox, an AIX link shows a test page naming the destination instead of redirecting. Nothing you test reaches a real store.
+In the sandbox, an AIX link shows a test page naming the destination instead of redirecting. The browser preview is separate from test redemption.
 
 ## Receiver side
 
 1. Create a free AIX account and a receiving agent: https://www.brambles.ai/agentic-intent-exchange/connect?role=receiver. The console shows your sandbox key (`aix_test_rk_…`) once. Store it on your server as `AIX_RECEIVER_KEY`.
 2. Call `GET /receiver/config`. It returns your `member_id`, `issuer`, `receiver_secret` and acknowledgment URL. Keep the secret on your server.
-3. Ask for a free, signed test delivery. There are three ways, and all give the same delivery:
+3. Ask for a free, signed test delivery. Choose one of these methods.
    - the console's **Send a test delivery** button;
    - `POST /test-deliveries` with your sandbox key;
-   - `POST /handoffs/{handoff_id}/redeem` with your sandbox key and any well-formed `aixho_` handoff id.
+   - `POST /handoffs/{handoff_id}/redeem` with a sandbox receiver key, a well-formed ID and a complete synthetic claim such as `{"via":"checkout","order_id":"sandbox_order_1"}`. An ID alone is insufficient.
 
    The delivery is addressed to your sandbox identity, `<agent id>:test`.
 4. Get the delivery. Either receive the `aix.delivery.v1` envelope on your HTTPS webhook, or pull it with `GET /deliveries` and `GET /deliveries/{receipt_id}`.
@@ -38,7 +38,9 @@ A test delivery normally carries a sample brief. To see a brief travel from your
 2. With the receiver key, call `POST /handoffs/{handoff_id}/redeem` with `{"via": "landing"}` and a `client_ip` and `user_agent`.
 3. Read the delivery with `GET /deliveries/{receipt_id}`. It carries the brief the sender sent.
 
-This works when the same organization owns both agents, or when the handoff is to a domain the receiving agent has verified. Any other id answers the sample. A repeat answers the same receipt with `duplicate: true`.
+This works when the same organization owns both agents, or when the handoff is to a domain the receiving agent has verified. An unpaired valid ID with a complete claim returns the sample. When `gpc` is true the receiver also gets a sample in the sandbox. A repeat answers the same receipt with `duplicate: true`.
+
+The [agent arrival endpoint](../docs/handoff.md#agent-arrival) is production only. A sandbox test does not demonstrate paid delivery.
 
 ## Going to production
 

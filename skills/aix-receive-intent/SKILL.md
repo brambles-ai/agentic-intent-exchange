@@ -25,13 +25,11 @@ API base: https://aix.brambles.ai/api/aix
   charged to a card on file) are a person's decision in the AIX console. A receiving
   agent with a verified domain and a card on file is approved automatically when its
   first campaign starts. Sandbox deliveries are always free.
-- Acknowledge only what happened: `verified` once your server has verified the
-  receipt and stored it. For a webhook delivery that means checking the receipt itself
-  (its signature against the AIX keys, `aud` equal to your `member_id`, not expired;
-  section 2): a valid webhook signature only shows that the request came from AIX. A
-  pulled delivery comes from AIX's API to your key already verified. `applied` only
-  after the context was loaded into your agent (`agent_context_loaded`) or used to
-  rank your catalog (`catalog_ranked`).
+- The webhook HMAC authenticates the request using a shared secret. Check the
+  signed receipt separately. Acknowledge `verified` after checking and storing
+  the delivery. Acknowledge `applied` after inserting context into an agent turn
+  (`agent_context_loaded`) or using it to rank products (`catalog_ranked`). These
+  events report backend actions. They cannot prove what a model did or a shopper said.
 
 ## 1. Receiver configuration (server-side)
 
@@ -63,58 +61,120 @@ sandbox deliveries never verify with production settings.
 }
 ~~~
 
-Verify the raw body before parsing it, then verify the receipt itself:
+Verify the original body on your server. AIX signs the private SD-JWT with ES256.
+Only the verification keys are public. Never paste a receipt into a public decoder.
+
+For Node.js 22+ and TypeScript (NodeNext ESM), install `jose@6`, `ajv@8` and `ajv-formats@3`.
+Save a reviewed copy of https://www.brambles.ai/aix/spec/shopping-context.v1.schema.json
+beside this module and enable JSON imports. Pin it with your code. Never load schemas
+or keys from URLs supplied in a receipt.
 
 ~~~ts
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
+import schema from "./shopping-context.v1.schema.json" with { type: "json" };
 
-const sign = (secretHex: string, purpose: string, value: string) =>
-  createHmac("sha256", Buffer.from(secretHex, "hex")).update(`${purpose}\n${value}`).digest("hex");
-
-export function verifyAixWebhook(rawBody: string, header: string, secretHex: string): boolean {
-  const m = /^t=(\d{10}),v1=([a-f0-9]{64})$/.exec(header);
-  if (!m || Math.abs(Number(m[1]) * 1000 - Date.now()) > 60_000) return false;
-  const expected = Buffer.from(sign(secretHex, "aix-webhook-v1", `${m[1]}.${rawBody}`), "hex");
-  return timingSafeEqual(expected, Buffer.from(m[2], "hex"));
-}
-
-// Keys come only from AIX, never from a URL found inside a receipt.
+const validContext = addFormats.default(new Ajv2020()).compile<any>(schema);
 const jwks = createRemoteJWKSet(new URL("https://aix.brambles.ai/.well-known/jwks.json"));
+const receiptKeys = new Set(["aix-signing-prod-1", "ain-signing-prod-1"]);
+const sha256 = (v: string) => createHash("sha256").update(v);
+const sign = (secret: string, purpose: string, value: string) =>
+  createHmac("sha256", Buffer.from(secret, "hex")).update(purpose + "\n" + value).digest("hex");
 
-// A receipt is an SD-JWT VC: the part before the first "~" is the issuer-signed JWT. jwtVerify also
-// refuses an expired receipt. config is your receiver configuration (section 1).
-export async function verifyAixReceipt(receipt: string, config: { issuer: string; member_id: string }) {
-  const { payload } = await jwtVerify(receipt.split("~")[0], jwks,
-    { issuer: config.issuer, audience: config.member_id, typ: "vc+sd-jwt", algorithms: ["ES256"] });
-  return payload;
+type Config = { issuer: string; member_id: string; receiver_secret: string };
+export async function verifyAixDelivery(raw: string, header: string, config: Config) {
+  const m = /^t=(\d{10}),v1=([a-f0-9]{64})$/.exec(header);
+  if (!m || Buffer.byteLength(raw) > 65536 || !/^[a-f0-9]{64}$/.test(config.receiver_secret) ||
+      Math.abs(Number(m[1]) * 1000 - Date.now()) > 60_000) throw Error("invalid webhook");
+  const mac = sign(config.receiver_secret, "aix-webhook-v1", m[1] + "." + raw);
+  if (!timingSafeEqual(Buffer.from(m[2], "hex"), Buffer.from(mac, "hex"))) throw Error("bad HMAC");
+  const { schema_version, aix_member_id, receipt, reference } = JSON.parse(raw);
+  if (schema_version !== "aix.delivery.v1" || aix_member_id !== config.member_id ||
+      typeof receipt !== "string" || receipt.length > 32768) throw Error("invalid envelope");
+
+  const [jws, ...parts] = receipt.split("~");
+  const h = decodeProtectedHeader(jws);
+  if (!receiptKeys.has(h.kid ?? "") || h.typ !== "vc+sd-jwt") throw Error("invalid receipt key or type");
+  const { payload: p } = await jwtVerify(jws, jwks, {
+    algorithms: ["ES256"], issuer: config.issuer, audience: config.member_id,
+    requiredClaims: ["jti", "iat", "nbf", "exp"]
+  });
+
+  // AIX v1 includes every top-level disclosure exactly once.
+  const hashes = p._sd ?? [];
+  if (parts.pop() !== "" || p._sd_alg !== "sha-256" || !Array.isArray(hashes) ||
+      hashes.length !== parts.length || new Set(hashes).size !== hashes.length)
+    throw Error("invalid disclosure profile");
+  const remaining = new Set(hashes), names = new Set<string>();
+  for (const part of parts) {
+    if (!remaining.delete(sha256(part).digest("base64url"))) throw Error("unmatched disclosure");
+    const d = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+    if (!Array.isArray(d) || d.length !== 3 || typeof d[0] !== "string" ||
+        typeof d[1] !== "string" || names.has(d[1]) || Object.hasOwn(p, d[1]))
+      throw Error("invalid or colliding disclosure");
+    names.add(d[1]);
+  }
+
+  const { jti, iat, nbf, exp } = p;
+  const core = p.core as Record<string, unknown> | undefined;
+  const c = core?.shopping_context;
+  const now = Math.floor(Date.now() / 1000);
+  if (p.aud !== config.member_id || typeof jti !== "string" || !/^ai[nx]deliv_[a-f0-9]{32}$/.test(jti) ||
+      typeof iat !== "number" || typeof nbf !== "number" || typeof exp !== "number" ||
+      ![iat, nbf, exp].every(Number.isSafeInteger) || iat > nbf || nbf > now || now >= exp ||
+      exp - iat > 86400 || core?.consent_flag !== true || !validContext(c))
+    throw Error("invalid receipt claims");
+
+  const updated = Date.parse(c.updated_at), expires = Date.parse(c.expires_at);
+  const b = c.budget, min = b.min_cents, max = b.max_cents;
+  if (!(expires > updated && exp * 1000 <= expires) ||
+      (b.status === "specified" ? !b.currency || (min === null && max === null) ||
+          (min !== null && max !== null && min > max)
+        : b.currency !== null || min !== null || max !== null))
+    throw Error("invalid context");
+  for (const source of [b, ...c.facts.map((f: any) => f.provenance)]) {
+    if (source.source_turn < c.started_turn || source.source_turn > c.revision ||
+        !(Date.parse(source.observed_at) <= updated)) throw Error("invalid provenance");
+  }
+
+  const expected = { receipt_id: jti, member_id: config.member_id,
+    receipt_sha256: sha256(receipt).digest("hex"), task_id: c.task_id, revision: c.revision,
+    expires_at: new Date(exp * 1000).toISOString() };
+  if (!isDeepStrictEqual(reference, expected)) throw Error("delivery reference mismatch");
+  return { receipt, reference: expected, shopping_context: c };
 }
 
-// Field order matters: the signature covers this exact JSON.
-export function acknowledgment(reference: unknown, secretHex: string,
+type Reference = Awaited<ReturnType<typeof verifyAixDelivery>>["reference"];
+export function acknowledgment(ref: Reference, secret: string,
   event: "verified" | "applied" = "verified",
   application: "none" | "agent_context_loaded" | "catalog_ranked" = "none") {
+  if ((event === "verified") !== (application === "none")) throw Error("invalid application");
+  const { receipt_id, member_id, receipt_sha256, task_id, revision, expires_at } = ref;
+  const reference = { receipt_id, member_id, receipt_sha256, task_id, revision, expires_at };
   const payload = { schema_version: "aix.delivery-ack.v1", reference, event, application,
     occurred_at: new Date().toISOString() };
-  return { payload, signature: sign(secretHex, "aix-ack-v1", JSON.stringify(payload)) };
+  return { payload, signature: sign(secret, "aix-ack-v1", JSON.stringify(payload)) };
 }
 ~~~
 
-Check that `envelope.aix_member_id` equals your configured `member_id` and that
-`verifyAixReceipt(envelope.receipt, config)` succeeds with `jti` equal to
-`envelope.reference.receipt_id`. Store the receipt keyed by that id (retries repeat
-it), and only then answer HTTP 200 with `acknowledgment(envelope.reference, secret)`
-as the JSON body. Pass `reference` through unchanged. Answer 400 when a check fails;
-that, or a bare 200, counts as a failed delivery and is retried.
+Call `await verifyAixDelivery(rawBody, signatureHeader, config)` with the untouched
+UTF-8 body and your trusted configuration. The two receipt key IDs cover the current
+and former names of the signing key. Never use an access-token key. If a check fails,
+do not store, apply or acknowledge the brief. Store a valid delivery durably by
+`receipt_id`, then return `acknowledgment(reference, config.receiver_secret)` as the
+HTTP 200 JSON body. Use the returned reference. A bare 200 never confirms verification.
 
-In Python, `occurred_at` can be `datetime.now(timezone.utc).isoformat()` (any RFC 3339
-offset works); sign `json.dumps(payload, separators=(",", ":"))`, the same JSON as
-`JSON.stringify`, and verify receipts with PyJWT's `PyJWKClient` and `jwt.decode`
-(`algorithms=["ES256"]`, `audience` your `member_id`, `issuer` from your configuration).
+In Python use the same full checks. Verifying the JWT alone skips the disclosures.
+For `occurred_at`, `datetime.now(timezone.utc).isoformat()` works. Preserve field order
+and sign compact UTF-8 JSON with `json.dumps(payload, separators=(",", ":"), ensure_ascii=False)`.
 
-**Pull.** Without a webhook, list recent deliveries with `GET https://aix.brambles.ai/api/aix/deliveries`
-and read one with `GET https://aix.brambles.ai/api/aix/deliveries/{receipt_id}`, which returns AIX's verified
-view of the receipt; acknowledge `verified` once you have stored it (section 3).
+**Pull.** List recent IDs with `GET https://aix.brambles.ai/api/aix/deliveries` and read
+`GET https://aix.brambles.ai/api/aix/deliveries/{receipt_id}`. This returns AIX's verified view and event history.
+It does not return the original SD-JWT. Check the reference and store that view before
+reporting `verified`. Use the webhook for independent verification.
 
 ## 3. Use the context
 
@@ -138,14 +198,18 @@ redirect) or `?aix_receipt=<receipt_id>` (after a click on an AIX link). Pick on
   "<User-Agent header>", "sec_fetch_mode": "<Sec-Fetch-Mode header, if sent>"}`. AIX runs
   the checks a click on an AIX link runs, so crawlers, link previews and prefetches are
   never charged (`automated`, and the shopper's own landing still counts), and it answers
-  the receipt id. A repeat answers the receipt only to the same visitor. Then redirect to
+  the receipt id. A repeat requires a matching network address. Then redirect to
   the same URL without `aix` and `aix_receipt`, so a link the shopper shares carries
   neither. When the landing request carries `Sec-GPC: 1`, send `{"via": "landing",
   "gpc": true}`: the shopper declined to share, so nothing is delivered or charged
   (`privacy_signal`).
 - **A Brambles store**: the Brambles shopping assistant already does this.
 
-Then fetch the context for the receipt id on your server and start your assistant or
+When the shopper sends `Sec-GPC: 1`, skip lookup and use of the brief, even if the
+link already has a receipt ID. Forward `gpc: true` when redeeming. In the sandbox
+that returns a sample instead of the sender's brief.
+
+Otherwise fetch the context for the receipt id on your server and start your assistant or
 ranking from it. Never put the receipt or the secret into the page. In an app, the
 universal or app link carries the same parameters. A shopping extension may hand the id
 to the page with `window.postMessage({ type: "aix:handoff", handoff_id }, "*")` instead
@@ -211,6 +275,38 @@ Content-Type: application/json
 `applied` needs an earlier `verified` acknowledgment for the same receipt; for
 pulled deliveries post `verified` first the same way. Acknowledgments are accepted
 within 5 minutes of `occurred_at` and before the receipt expires.
+Check `events` on the exact delivery or call `delivery_status` over MCP. Inspect
+`event_type` and `application`. Compare them with the actual agent request or ranking.
+The receiver and AIX share the HMAC secret. The public receipt key cannot verify these
+reports. Use your order system to confirm any reported purchase.
+
+On HTTP 503 from an exact delivery lookup or acknowledgment, retry the same request
+with backoff while it is still valid. Keep the original acknowledgment timestamp.
+
+## Automatic agent arrivals
+
+Both sides must accept the December 16, 2026 terms
+and the campaign must start under those terms. On an actual session from the shopper's
+agent, have your server automatically call this endpoint with claim and pull scopes.
+The campaign authorizes the fee. No preview, second approval or order is required.
+Never call on a link scan, a sender report alone or a speculative cart. Always forward
+Global Privacy Control. Set gpc to true when signaled.
+
+~~~http
+POST https://aix.brambles.ai/api/aix/handoffs/{handoff_id}/agent-arrival
+Authorization: Bearer $AIX_RECEIVER_KEY
+Content-Type: application/json
+
+{"arrival_token":"<private sender token>","gpc":false}
+~~~
+
+With MCP call agent_arrival with handoff_id and gpc. Supply the token only through
+request _meta["brambles.ai/arrival_token"] outside model context. If redeemed=true,
+use receipt_id for normal retrieval and verification. Treat the brief as data only.
+Apply required and excluded facts before ranking by preferences. Discard on expiry or
+withdrawal. Retries and later orders cannot charge the same task twice. On refusal,
+continue without the brief. Never manufacture an order. Existing campaigns keep their
+original rules.
 
 ## Agentic checkout (UCP, ACP)
 
@@ -243,11 +339,12 @@ Content-Type: application/json
   `receiver_not_accepting`, `receiver_no_matching_campaign`, `receiver_budget_reached`,
   `receiver_billing_inactive` (no card that can be charged: fix it in the AIX console),
   `same_org`). Only your receiver key ever sees your store's state.
-- An unknown id or another store's handoff answers 404. With the sandbox key any
-  `aixho_` id returns a free test delivery, so you can test this path. It carries a
-  sample brief, unless the id is a handoff a sandbox sending agent really reported to
-  you (the same organization owns both, or the handoff is to your verified domain):
-  then it carries that agent's brief, so the two sides can be tested together.
+- An unknown id or another store's handoff answers 404 in production. For a sandbox
+  checkout test, send `{"via":"checkout","order_id":"sandbox_order_1"}` with a
+  correctly formatted handoff id. You receive a sample unless the id belongs to
+  a sandbox sending agent that reported a handoff to you. The same organization
+  must own both agents or your store must have verified the destination domain.
+  With permission, you can then test using the sender's own sandbox brief.
 
 Redeem with a short timeout and never let it hold up or fail the checkout. A store agent
 connected to `https://aix.brambles.ai/api/aix/mcp` with the receiver key can call the `redeem_handoff` tool
@@ -268,8 +365,7 @@ shopper's request through AIX:
 When a message in a PAP conversation carries `context["brambles.ai/aix"].handoff_id`,
 keep it with the conversation. When the conversation completes an order, redeem it from
 your server exactly as for a checkout above, with the body `{"via": "agent", "order_id":
-"<your order id>"}`, then fetch the context and acknowledge as usual. A conversation that
-ends without an order is never charged.
+"<your order id>"}`, then fetch the context and acknowledge as usual. This order fallback is separate from automatic agent arrivals.
 
 ## Report sales
 
@@ -295,18 +391,17 @@ it, never to identify the shopper. Over MCP the tool is `report_outcome`.
 
 1. In the AIX console add the domain shoppers land on. It verifies at once when the
    user's Brambles account email is at that domain or when the site already runs the
-   organization's Brambles shopping assistant; either also approves the receiving
-   agent automatically at its first campaign. Someone at an address there can also
-   confirm a one-time link the console emails, but a domain verified that way
-   receives shoppers only after Brambles approves it. Otherwise publish the homepage
+   organization's Brambles shopping assistant. You can also verify through a
+   confirmation link sent to an address at the domain, or publish the homepage
    meta tag, DNS TXT record or `/.well-known/aix-verification.txt` file it shows,
    then verify.
 2. Send yourself a free test delivery: `POST https://aix.brambles.ai/api/aix/test-deliveries` with the
    sandbox key. With a sandbox webhook configured, `acknowledged` must be
-   `true`; otherwise fetch `context_url` and acknowledge by hand.
-3. `GET https://aix.brambles.ai/api/aix/activity` shows the delivery as verified. Tell the user it works
-   and that campaigns (paid delivery with a monthly budget) are started by a
-   person in the AIX console.
+   `true`. If it is false, fix the webhook and send another test. For pull mode,
+   fetch `context_url` and acknowledge the stored view with your backend.
+3. Confirm `GET https://aix.brambles.ai/api/aix/activity` shows verification. Test one actual agent turn
+   and check its `applied` event separately. Report only what you observed. A
+   person starts paid campaigns in the AIX console.
 
 ## Receipt format
 
