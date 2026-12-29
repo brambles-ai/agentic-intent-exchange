@@ -2,7 +2,7 @@
 
 A shopper tells an assistant, “I need wide running shoes under $150.” With permission, the store’s assistant can start by checking sizes in stock. Brambles operates AIX to carry those requirements to the selected store without sending the conversation.
 
-**[Read the white paper](https://www.brambles.ai/agentic-intent-exchange/paper)** · [Download version 1.2](paper/AIX-White-Paper-1.2.pdf) · [One-page overview](paper/AIX-Overview.pdf)
+**[Read the white paper](https://www.brambles.ai/agentic-intent-exchange/paper)** · [Download version 1.3](paper/AIX-White-Paper-1.3.pdf) · [One-page overview](paper/AIX-Overview.pdf)
 
 ## What the store can verify
 
@@ -22,7 +22,7 @@ Starting an eligible campaign authorizes [automatic delivery on a qualifying age
 | `docs/` | Short notes on the brief, the signed receipt and the handoff, drawn from the public docs. |
 | `examples/` | One example brief as JSON, and a walkthrough of a sandbox handoff. |
 | `skills/` | The three AIX skills, exactly as `https://aix.brambles.ai` serves them: two setup skills for coding agents, and one for a store's own agent. |
-| `paper/` | [White paper 1.2, overview and archive](paper/README.md). |
+| `paper/` | [White paper 1.3, overview and archive](paper/README.md). |
 
 ## How to try it
 
